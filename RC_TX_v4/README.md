@@ -7,7 +7,7 @@ Custom ESP32-S3 based RC transmitter built into a DJI Phantom 2 transmitter case
 | Component | Part | Notes |
 |---|---|---|
 | MCU | ESP32-S3-N16R8 | 16MB flash, 8MB OPI PSRAM, dual USB-C. Board mounted **reversed** in the case (physical left/right swapped) |
-| Display | GMG12864-06D (ST7565R) | 128×64 monochrome, SPI, shares bus with nRF24 |
+| Display | GMG12864-06D (ST7565R) | 128×64 monochrome, software SPI on the nRF24 SCK/MOSI pins |
 | Radio (long range) | nRF24L01+ | SPI, channel 100 |
 | Radio (telemetry link) | built-in WiFi (ESP-NOW) | channel 1 |
 | Battery monitor | Adafruit INA219 | I2C, address 0x40 |
@@ -43,7 +43,7 @@ Custom ESP32-S3 based RC transmitter built into a DJI Phantom 2 transmitter case
 | 14 | I2C SCL — shared by INA219 + PCF8575 |
 | 15 | SPI MISO — nRF24 only (display doesn't need it) |
 | 16 | Display CS |
-| 20 | Display backlight (PWM) |
+| 20 | Display backlight (PWM) — ⚠️ shared with native USB D+, see `config.h` |
 | 45 | Display DC |
 | 17, 18, 19, 21, 39, 40, 41, 42, 46, 47, 48 | **free** — previously used for buttons/switches/LED before PCF8575 migration |
 
@@ -86,22 +86,23 @@ Note: module silkscreen uses port-based labels (P0–P7, P10–P17); the bit ind
 
 ## Features
 
-- **Model profiles** — 4 storable slots (name, type, radio mode, calibration, expo/rate, ESP-NOW peer), persisted to NVS. Copy and reset supported from the Models screen.
-- **Gimbal calibration wizard** — 3-step guided process (idle → center → extreme).
+- **Model profiles** — 4 storable slots (name, type, radio mode, calibration, expo/rate, ESP-NOW peer), persisted to NVS. On the Models screen: **OK** activates, **Right** edits, hold **Up** + OK copies the active model, hold **Down** + OK resets. Pressing Up/Down moves the cursor first; copy/reset applies to the slot highlighted *after* that move. Both ask for confirmation (OK = yes, Back = no).
+- **A model must be paired before it transmits** — an unpaired (new or reset) model sends nothing, so other receivers paired to this TX can't react to it.
+- **Gimbal calibration wizard** — 3-step guided process (idle → center → extreme). Throttle is held at idle (centre for Car) from the first OK until you leave the screen; other channels stay live. It is rejected if any gimbal axis did not move; an untouched pot keeps its old calibration.
 - **Axis reverse** — per-channel toggle, stored per model.
 - **Expo & Rates** — FlySky-style screen with live curve graph; per-channel expo (0–100%) and rate (50–100%), plus selectable TX update rate (25/50/100 Hz).
-- **Dual radio** — nRF24L01+ (long range, one-way) and ESP-NOW (bidirectional, supports telemetry and USB HID passthrough). Switchable per model.
+- **Radio** — ESP-NOW (bidirectional, telemetry). The nRF24L01+ mode is selectable but **currently disabled** (`nrfInit()` is commented out), so it transmits nothing.
 - **ESP-NOW pairing** — broadcast-based handshake; receiver MAC is saved per model and automatically reloaded/re-registered on boot and model switch.
 - **Telemetry** — RSSI, link quality, RX battery voltage, RX arm state received back from the receiver over ESP-NOW; shown in the status bar and a dedicated Telemetry screen.
 - **USB HID gamepad mode** — TX can act as a USB joystick/gamepad directly over its native USB-C port for simulator use.
 - **Shared packet structs** — channel data and pairing packets use identical `struct` definitions (`ChannelPkt`, `EspNowDataPkt`, `EspNowPkt`, `TelemetryPkt`) on TX and RX, copy-pasted byte-for-byte to eliminate encoding mismatches. No manual byte-packing.
 - **Home screen** — Radiomaster-Pocket-style stick indicators (3px fill bar for throttle, dot-sliders for elevator/rudder/aileron), telemetry column, model icon, pot bars, switch states (shown by channel number, not function name, since function varies per model type), low-battery and throttle-high warning overlays.
-- **Non-blocking buzzer + vibromotor** — both run through independent state machines (`buzzTick()` / `vibroTick()`), never stall the main loop.
+- **Non-blocking buzzer + vibromotor** — both run through the same state machine (`pulseTick()`), never stall the main loop.
   - Buzzer: menu navigation, battery alerts, throttle alerts.
   - Vibromotor: battery alerts, throttle alerts, connection-lost alert (vibro only, no buzzer, for connection loss).
 - **Backlight auto-dim** — dims after 30s idle, restores on any button press.
 - **Boot animation** — expanding frame + title fade-in.
-- **Throttle-low startup safety** — boot halts on a warning screen (with periodic beep) until the throttle stick is confirmed at minimum, preventing an accidental high-throttle arm right after power-on.
+- **Throttle startup safety** — boot halts on a warning screen (with periodic beep) until the throttle stick is at idle: minimum, or centre for Car models.
 - **Hardware watchdog** — 3s timeout via `esp_task_wdt`; reboots automatically if the main loop ever locks up (e.g. an I2C/SPI hang) instead of leaving the TX frozen.
 - **EMA-filtered ADC and battery readings** — gimbal/pot inputs and battery voltage use exponential moving average filtering instead of blocking multi-sample averaging, reducing per-cycle blocking time while keeping smooth values.
 - **Packet sequence numbers** — `ChannelPkt` includes a wrapping 8-bit sequence counter, letting the receiver distinguish genuinely dropped packets from normal link latency (separate from the per-second link-quality estimate).
@@ -123,7 +124,7 @@ Mixing runs after per-axis expo/rate, overwriting specific channel slots in plac
 | V-Tail | Elevator + Rudder stick | CH2 = ruddervatorL, CH4 = ruddervatorR |
 | Flaperon | Aileron stick + Pot A (flap slider) | CH1 = aileronL, **CH6 = aileronR** (Camera slot repurposed) |
 
-⚠️ **Flaperon repurposes CH6** (normally the Camera/Aux channel) as the second aileron servo output. Don't use the Flaperon mixer on a model where CH6 is wired to something else.
+⚠️ **Flaperon repurposes CH6** (normally the Camera/Aux channel) as the second aileron servo output. Don't use the Flaperon mixer on a model where CH6 is wired to something else. The receiver's default `CH_MAP` does not output CH6 — change `CH_MAP` or use the Ch Map screen.
 
 ## Libraries Required
 
@@ -149,7 +150,8 @@ Mixing runs after per-axis expo/rate, overwriting specific channel slots in plac
 
 ## Known Constraints
 
-- nRF24 and the display share the same SPI bus (MOSI=7, SCK=9) — display uses hardware SPI, no conflict.
+- **USB gamepad (sim mode):** `USB.begin()` switches the native USB port to gamepad mode at startup, so the Serial Monitor on that port is expected to stop there. GPIO 20 is also USB D+, so backlight PWM on it may have no effect.
+- nRF24 and the display share pins MOSI=7 / SCK=9, but the display is driven by **software** SPI. Re-enabling nRF24 needs hardware SPI for the display and a bus lock.
 - INA219 and PCF8575 share the same I2C bus (SDA=13, SCL=14) — no conflict since both are proper I2C devices with distinct addresses.
 - GPIO 35/36/37 reserved for OPI PSRAM — never assign to peripherals.
 - All custom enums/structs must be declared before any function definition in the `.ino` file (Arduino's auto-generated function prototypes are inserted immediately after the last `#include`, so any type used in a later function signature must already be visible at that point).

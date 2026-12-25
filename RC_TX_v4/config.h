@@ -1,6 +1,6 @@
 #pragma once
 // =============================================================================
-// RC TRANSMITTER v3.0 — config.h
+// RC TRANSMITTER v4 — config.h
 // Board : ESP32-S3-N16R8 DevKitC (16MB Flash, 8MB OPI PSRAM, dual USB-C)
 // Mount : Board REVERSED in case — physical left/right swapped
 //
@@ -8,7 +8,6 @@
 // =============================================================================
 
 #define FW_VERSION   "4.0.0"
-#define MODEL_NAME   "Model 1"
 
 // ── I2C ───────────────────────────────────────────────────────────────────────
 #define PIN_I2C_SDA     13
@@ -49,18 +48,21 @@
 #define PCF_SW3B_A      9    // P9  — 3-pos Camera pin A
 #define PCF_SW3B_B      10   // P10 — 3-pos Camera pin B
 
-// ── PCF8575 outputs (P11-P12, active LOW) ────────────────────────────────────
+// ── PCF8575 outputs (P11-P13, active LOW) ────────────────────────────────────
 // LED:    connect between 3.3V and P11 via 330Ω resistor (P11 LOW = LED on)
 // Buzzer: connect between 3.3V and P12 via 100Ω resistor or direct (P12 LOW = on)
 #define PCF_LED         11   // P11 — status LED (active LOW)
 #define PCF_BUZZER      12   // P12 — buzzer (active LOW)
-#define PCF_VIBRO       13   // P15 — vibromotor module IN pin (active LOW)
-// P14-P15 spare (bits 14-15)
+#define PCF_VIBRO       13   // P15 (module label) — vibromotor IN pin (active LOW)
+// bits 14-15 (module P16/P17) spare
 
 // ── Freed GPIOs (now free for future use) ────────────────────────────────────
-// 17 18 20 21 39 40 41 42 46 47 48
+// 17 18 21 39 40 41 42 46 47 48
+// (GPIO 19/20 are the native USB D-/D+ pins — not "free" while USB HID sim mode is used)
 
 // ── Outputs ───────────────────────────────────────────────────────────────────
+// GPIO 20 is also USB D+: USB.begin() takes the pin over, so backlight PWM/dimming may have no
+// effect. If so, rewire the backlight to a free pin (17, 18 or 21) and change this define.
 #define PIN_LCD_BL      20   // backlight PWM — GPIO 20
 
 // ── Display GMG12864-06D (ST7565R, SPI) ──────────────────────────────────────
@@ -81,7 +83,7 @@
 
 // ── Radio ─────────────────────────────────────────────────────────────────────
 #define RF_CHANNEL      100
-#define RF_PAYLOAD_SIZE 20
+#define RF_PAYLOAD_SIZE 21   // = sizeof(ChannelPkt): 1 seq byte + 10 x uint16 (was 20, which cut off CH10)
 #define ESPNOW_CHANNEL  1
 
 // ── Channels ──────────────────────────────────────────────────────────────────
@@ -93,5 +95,4 @@
 #define CH_THROTTLE_MIN 1000
 
 // ── ADC ───────────────────────────────────────────────────────────────────────
-#define ADC_SAMPLES     8
 #define ADC_MAX         4095

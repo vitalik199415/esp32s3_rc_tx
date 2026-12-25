@@ -37,14 +37,14 @@
 | 1,2,3,4,5,7 | Servo outputs (default `CH_MAP = {0,1,2,3,6,7}` → AIL,ELE,THR,RUD,ARM,RTH) |
 | 8 | Status LED (active LOW) |
 | 9 | BOOT (pairing trigger) |
-| 3 | optional RX battery sense (divider 100k+47k), `RX_VBAT_PIN -1` to disable |
+| 0 | optional RX battery sense (divider 100k+47k, ADC1), `RX_VBAT_PIN -1` to disable. Must never share a servo pin (compile-time checked) |
 
 ### Channel map (both boards)
 CH1 Aileron, CH2 Elevator, CH3 Throttle, CH4 Rudder, CH5 FlightMode, CH6 Camera, CH7 ARM, CH8 RTH, CH9 PotA, CH10 PotB.
 
 ## 2. Completed Features
 
-**TX:** 4 model profiles (NVS), gimbal calibration wizard, axis reverse, Expo/Rate screen with FlySky-style live curve graph + selectable TX freq (25/50/100Hz), dual radio (nRF24 + ESP-NOW, switchable per model), ESP-NOW pairing (MAC saved per model, auto-restored on boot/model-switch), telemetry display (RSSI/LQ/RX voltage/ARM from RX), USB HID gamepad sim mode, model copy/reset, fixed-wing mixer presets (None/Elevon/V-Tail/Flaperon — Flaperon repurposes CH6), flight timer (resets on disarm), configurable battery alert thresholds (Settings menu), non-blocking buzzer+vibromotor (vibro = battery/throttle/**connection-lost-only**, buzzer = menu+battery+throttle), backlight auto-dim, boot logo splash, throttle-low startup safety lockout, hardware watchdog (`esp_task_wdt`), EMA-filtered ADC + battery readings, packet sequence numbers for loss detection, smoothed ESP-NOW link quality, reduced NVS writes (single-slot saves). Custom icons in `icons.h` (logo, plane/sedan/heli/drone).
+**TX:** 4 model profiles (NVS), gimbal calibration wizard, axis reverse, Expo/Rate screen with FlySky-style live curve graph + selectable TX freq (25/50/100Hz), ESP-NOW radio (nRF24 mode selectable but currently disabled), ESP-NOW pairing (MAC saved per model, auto-restored on boot/model-switch), telemetry display (RSSI/LQ/RX voltage/ARM from RX), USB HID gamepad sim mode, model copy/reset, fixed-wing mixer presets (None/Elevon/V-Tail/Flaperon — Flaperon repurposes CH6), flight timer (resets on disarm), configurable battery alert thresholds (Settings menu), non-blocking buzzer+vibromotor (vibro = battery/throttle/**connection-lost-only**, buzzer = menu+battery+throttle), backlight auto-dim, boot logo splash, throttle-idle startup safety lockout, hardware watchdog (`esp_task_wdt`), EMA-filtered ADC + battery readings, packet sequence numbers for loss detection, smoothed ESP-NOW link quality, reduced NVS writes (single-slot saves). Custom icons in `icons.h` (logo, plane/sedan/heli/drone).
 
 **RX:** ESP-NOW pairing (broadcast handshake), failsafe (500ms timeout, single-source-of-truth state machine), telemetry send-back every 500ms, configurable `CH_MAP[]`, rate-limited+threshold-gated servo writes (50Hz, skips redundant writes), optional EMA servo smoothing, watchdog, automatic ESP-NOW reconnect (boot retry w/ backoff + runtime total-silence recovery), startup servo-attach validation with LED fail-count indicator, packet-loss stats (`droppedPkts`).
 
@@ -53,17 +53,19 @@ CH1 Aileron, CH2 Elevator, CH3 Throttle, CH4 Rudder, CH5 FlightMode, CH6 Camera,
 ## 3. Current Full Code
 
 See attached files — **these are authoritative, do not reconstruct from memory:**
-- `RC_TX_v4.ino` (~2370 lines) + `config.h` + `icons.h`
-- `rc_receiver_espnow.ino` (~580 lines)
+- `RC_TX_v4.ino` (~2500 lines) + `config.h` + `icons.h`
+- `rc_receiver_espnow.ino` (~680 lines)
 - Full READMEs with complete pin tables already exist in each folder — refer to those for anything not covered above.
 
 ⚠️ **Arduino preprocessor rule (recurring bug source):** ALL enums/structs/global vars used in ANY function signature must be declared before the first function definition in the file (Arduino auto-inserts prototypes right after the last `#include`). When adding new types, place them in the TYPES block near the top, before `pcfRead()`/PCF8575 driver code.
 
-⚠️ File uses **CRLF line endings** (Windows/Arduino IDE) — preserve when editing.
+⚠️ Line endings are **LF**, except `icons.h` (CRLF) — preserve when editing.
 
 ## 4. Known Bugs / Open Items
 
-- **No known open bugs** as of last session (mixerTypeNames missing-declaration bug was found and fixed).
+- **nRF24 mode transmits nothing:** `nrfInit()` is commented out in `setup()`. The display is bit-banged (software SPI) on the same SCK/MOSI pins from the other core, and the receiver has no nRF24 code. Planned after ESP-NOW is finished — keep the code.
+- **Flaperon needs a receiver change:** the default `CH_MAP` does not output CH6 (second aileron). Edit `CH_MAP` or route CH6 elsewhere on the Ch Map screen.
+- **Car/boat failsafe:** `FAILSAFE_THROTTLE_US` in the receiver is `CH_MIN`; set `CH_MID` for a forward/reverse ESC.
 - **Pending discussion, not started:** power button module (self-latching power switch, hardware solves TX on/off cleanly — preferred direction over deep sleep) and/or ESP32 deep sleep (rejected as primary approach due to INA219/nRF24 residual draw + RTC-GPIO restriction conflicting with PCF8575 buttons).
 
 ### Suggested next features (not yet implemented, prioritized)

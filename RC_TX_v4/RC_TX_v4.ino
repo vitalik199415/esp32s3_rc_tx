@@ -1,5 +1,5 @@
 // =============================================================================
-// RC TRANSMITTER v3.1
+// RC TRANSMITTER v4
 // Features: NVS persistence, model profiles (4 slots), gimbal calibration,
 //           scrollable menu, all inputs, nRF24 + ESP-NOW + USB HID
 //
@@ -19,10 +19,12 @@
 #include <RF24.h>
 #include <esp_now.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <esp_mac.h>
 #include <USB.h>
 #include <USBHIDGamepad.h>
 #include "freertos/semphr.h"
+#include <esp_task_wdt.h>
 #include "config.h"
 #include "icons.h"
 
@@ -34,7 +36,7 @@ enum RadioMode  : uint8_t { RADIO_NRF24 = 0, RADIO_ESPNOW = 1 };
 enum PktType    : uint8_t { PTYPE_DATA=0x01, PTYPE_PAIR_REQ=0x10, PTYPE_PAIR_ACK=0x11, PTYPE_PAIR_DONE=0x12, PTYPE_TELEMETRY=0x20 };
 enum PairState  : uint8_t { PAIR_IDLE, PAIR_SEARCHING, PAIR_SUCCESS, PAIR_TIMEOUT };
 
-struct TelemetryPkt {
+struct __attribute__((packed)) TelemetryPkt {
     PktType  type;       // PTYPE_TELEMETRY
     int8_t   rssi;       // dBm (negative, e.g. -65)
     uint8_t  lq;         // link quality 0-100%
@@ -43,7 +45,7 @@ struct TelemetryPkt {
     int8_t   rxTemp;     // reserved / future
 };
 
-struct EspNowPkt {
+struct __attribute__((packed)) EspNowPkt {
     PktType type;
     uint8_t mac[6];
     uint8_t data[20]; // channel bytes when PTYPE_DATA
@@ -66,6 +68,9 @@ struct __attribute__((packed)) EspNowDataPkt {
     PktType    type;       // always PTYPE_DATA
     ChannelPkt ch;
 };
+static_assert(sizeof(TelemetryPkt)  == 7, "TelemetryPkt layout changed — update the RX too");
+static_assert(sizeof(ChannelPkt)    == RF_PAYLOAD_SIZE, "nRF24 payload must hold a whole ChannelPkt");
+static_assert(sizeof(EspNowDataPkt) == 22, "EspNowDataPkt layout changed — update the RX too");
 enum ModelType  : uint8_t { MODEL_AIRPLANE = 0, MODEL_CAR = 1, MODEL_HELI = 2, MODEL_DRONE = 3 };
 // Simple fixed-wing mixer presets. Mixing happens entirely on TX — the RX
 // just outputs whatever value lands in each channel slot, unaware mixing
@@ -77,7 +82,8 @@ enum ModelType  : uint8_t { MODEL_AIRPLANE = 0, MODEL_CAR = 1, MODEL_HELI = 2, M
 //            as the second aileron output for models using this mixer.
 enum MixerType  : uint8_t { MIXER_NONE = 0, MIXER_ELEVON = 1, MIXER_VTAIL = 2, MIXER_FLAPERON = 3 };
 enum BtnEvent   : uint8_t { BTN_NONE, BTN_UP, BTN_DOWN, BTN_BACK, BTN_RIGHT, BTN_OK };
-enum CalibState : uint8_t { CALIB_IDLE, CALIB_CENTER, CALIB_EXTREME, CALIB_DONE };
+enum ConfirmAction : uint8_t { CONFIRM_NONE, CONFIRM_COPY, CONFIRM_RESET };
+enum CalibState : uint8_t { CALIB_IDLE, CALIB_CENTER, CALIB_EXTREME, CALIB_DONE, CALIB_FAILED };
 
 enum UiState : uint8_t {
     UI_HOME = 0, UI_MENU,
@@ -114,6 +120,15 @@ struct BtnState {
     uint32_t lastChange, pressStart, lastRepeat;
 };
 
+// Non-blocking on/off pulse train on one PCF8575 output (buzzer, vibromotor)
+struct Pulser {
+    uint8_t  pin;
+    uint8_t  count;          // pulses left, 0 = idle
+    bool     on;
+    uint32_t endMs;
+    uint16_t onMs, offMs;
+};
+
 struct Setting {
     const char* label;
     int value, minVal, maxVal, step;
@@ -130,8 +145,31 @@ PCF8575 pcf8575(PCF8575_ADDR); // attaches to default Wire instance
 
 static uint16_t pcfCache = 0xFFFF; // cached input state for pollButtons/readSwitches
 
+// Wire is shared by three users on two cores (PCF8575 read in radioTask, PCF8575 writes
+// + INA219 in loop()). Wire's internal buffers are not task-safe, so every transaction
+// goes through i2cMux. Created at the top of setup(); NULL-safe before that.
+static SemaphoreHandle_t i2cMux = nullptr;
+static bool i2cLock()   { return !i2cMux || xSemaphoreTake(i2cMux, pdMS_TO_TICKS(100)) == pdTRUE; }
+static void i2cUnlock() { if (i2cMux) xSemaphoreGive(i2cMux); }
+
+// PCF8575 health. Switches are active-LOW, so a failed read that returned zeros would look
+// like every switch (ARM, RTH...) closed. On a failed probe we keep the last good cache
+// instead, and raise pcfFault after 5 consecutive failures so the UI can warn.
+static volatile uint8_t pcfFailCount = 0;
+static volatile bool    pcfFault     = false;
+
 // Refresh cache from PCF8575 — call periodically in loop
 void pcfRead() {
+    if (!i2cLock()) return;
+    Wire.beginTransmission(PCF8575_ADDR);
+    if (Wire.endTransmission() != 0) {          // address probe: no ACK -> keep old cache
+        if (pcfFailCount < 255) pcfFailCount++;
+        if (pcfFailCount >= 5) pcfFault = true;
+        i2cUnlock();
+        return;
+    }
+    pcfFailCount = 0;
+    pcfFault     = false;
     PCF8575::DigitalInput di = pcf8575.digitalReadAll();
     pcfCache = (uint16_t)(
         ((uint16_t)di.p0)        | ((uint16_t)di.p1  << 1)  |
@@ -143,11 +181,14 @@ void pcfRead() {
         ((uint16_t)di.p12 << 12) | ((uint16_t)di.p13 << 13) |
         ((uint16_t)di.p14 << 14) | ((uint16_t)di.p15 << 15)
     );
+    i2cUnlock();
 }
 
 // Set a single PCF output pin — library manages shadow register internally
 void pcfSetPin(uint8_t bit, bool low) {
+    if (!i2cLock()) return;
     pcf8575.digitalWrite(bit, low ? LOW : HIGH);
+    i2cUnlock();
 }
 
 // Returns true if INPUT pin is LOW (active/pressed)
@@ -155,13 +196,9 @@ bool pcfPin(uint8_t bit) {
     return !(pcfCache & (1u << bit));
 }
 
-// LED, buzzer, vibromotor via PCF8575 (active LOW: LOW = on)
-void ledOn()    { pcfSetPin(PCF_LED,    true);  }
-void ledOff()   { pcfSetPin(PCF_LED,    false); }
-void buzzOn()   { pcfSetPin(PCF_BUZZER, true);  }
-void buzzOff()  { pcfSetPin(PCF_BUZZER, false); }
-void vibroOn()  { pcfSetPin(PCF_VIBRO,  true);  }
-void vibroOff() { pcfSetPin(PCF_VIBRO,  false); }
+// Status LED (active LOW: LOW = on)
+void ledOn()  { pcfSetPin(PCF_LED, true);  }
+void ledOff() { pcfSetPin(PCF_LED, false); }
 
 // =============================================================================
 // FORWARD DECLARATIONS
@@ -236,22 +273,22 @@ uint8_t      activeModel = 0;
 const char* modelTypeNames[] = { "Airplane", "Car", "Heli", "Drone" };
 const char* mixerTypeNames[] = { "None", "Elevon", "V-Tail", "Flaperon" };
 
+void modelDefault(uint8_t idx) {
+    ModelProfile& p = models[idx];
+    snprintf(p.name, sizeof(p.name), "Model %d", idx + 1);
+    p.type      = MODEL_AIRPLANE;
+    p.radioMode = RADIO_ESPNOW; // the receiver is ESP-NOW only (no nRF24 code on the RX)
+    memset(p.espnowPeer, 0xFF, 6); // unpaired — nothing is sent until paired
+    for (int i = 0; i < 6; i++) p.axCal[i] = { 0, ADC_MAX/2, ADC_MAX, false };
+    p.axCal[1].reversed = true;
+    for (int i = 0; i < 4; i++) { p.expo[i] = 0; p.rate[i] = 100; }
+    p.txFreqHz  = 50;
+    p.mixerType = MIXER_NONE;
+    for (int i = 0; i < 10; i++) p.chRemap[i] = i; // identity — no remap
+}
+
 void modelsDefault() {
-    const char* names[MODEL_COUNT] = { "Model 1","Model 2","Model 3","Model 4" };
-    for (int m = 0; m < MODEL_COUNT; m++) {
-        strncpy(models[m].name, names[m], 16);
-        models[m].type      = MODEL_AIRPLANE;
-        models[m].radioMode = RADIO_NRF24;
-        memset(models[m].espnowPeer, 0xFF, 6);
-        for (int i = 0; i < 6; i++) {
-            models[m].axCal[i] = { 0, ADC_MAX/2, ADC_MAX, false };
-        }
-        models[m].axCal[1].reversed = true;
-        for (int i = 0; i < 4; i++) { models[m].expo[i] = 0; models[m].rate[i] = 100; }
-        models[m].txFreqHz  = 50;
-        models[m].mixerType = MIXER_NONE;
-        for (int i = 0; i < 10; i++) models[m].chRemap[i] = i; // identity — no remap
-    }
+    for (int m = 0; m < MODEL_COUNT; m++) modelDefault(m);
 }
 
 void modelsLoad() {
@@ -308,10 +345,9 @@ bool      espnowOk    = false;
 bool      simModeOn   = false;
 bool      espnowSendOk = false;
 
-// Mutex protecting channels[] between Core 0 radioTask (writer) and Core 1 loop() (reader).
-// NOTE: INA219 and PCF8575 both share Wire — INA219 reads in loop() at ~1Hz and PCF8575
-// reads in radioTask at 100Hz. Collision probability is very low and smoothing absorbs
-// any single corrupted sample. Add a Wire mutex here if this proves problematic.
+// Guards what radioTask (Core 0) reads while loop() (Core 1) changes it: channels[],
+// ADC filter state, activeModel/calibration and the ESP-NOW peer. Wire has its own i2cMux.
+// Created at the top of setup().
 static SemaphoreHandle_t sharedMux = nullptr;
 
 // Telemetry received from RX (populated by onEspNowRecv)
@@ -334,27 +370,27 @@ const uint32_t PAIR_TIMEOUT_MS   = 30000;
 const uint32_t PAIR_REQ_INTERVAL = 500;
 uint8_t   espnowPeer[6] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF };
 
-// Apply active model settings
-void modelApply() {
-    switchRadioMode(models[activeModel].radioMode);
-    // Load THIS model's saved peer MAC into the active global — not the
-    // other way around. Previously this was reversed, which silently
-    // overwrote each model's saved receiver with whatever the global
-    // happened to hold (broadcast FF:FF:FF:FF:FF:FF on boot, or leftover
-    // from whichever model was active before).
-    memcpy(espnowPeer, models[activeModel].espnowPeer, 6);
+const uint8_t BROADCAST_MAC[6] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF };
 
-    // Re-register the ESP-NOW peer with the now-correct MAC.
-    // Skipped on the very first call during setup() since ESP-NOW isn't
-    // initialized yet; espnowInit() will register the peer itself using
-    // this freshly-loaded espnowPeer value.
-    if (espnowOk) {
-        if (esp_now_is_peer_exist(espnowPeer)) esp_now_del_peer(espnowPeer);
-        esp_now_peer_info_t peer = {};
-        memcpy(peer.peer_addr, espnowPeer, 6);
-        peer.channel = ESPNOW_CHANNEL; peer.encrypt = false;
-        esp_now_add_peer(&peer);
-    }
+void addPeer(const uint8_t* mac) {
+    if (esp_now_is_peer_exist(mac)) return;
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, mac, 6);
+    peer.channel = ESPNOW_CHANNEL; peer.encrypt = false;
+    esp_now_add_peer(&peer);
+}
+
+// Make the active model's radio mode and receiver current.
+// Caller holds sharedMux once radioTask is running.
+void modelApply() {
+    radioMode   = models[activeModel].radioMode;
+    radioLinked = false;
+    linkQuality = 0;
+    // Telemetry belongs to the previous receiver, unless both models share it
+    if (memcmp(espnowPeer, models[activeModel].espnowPeer, 6) != 0) telem.fresh = false;
+    memcpy(espnowPeer, models[activeModel].espnowPeer, 6);
+    // Before espnowInit() runs (boot) there is nothing to register yet.
+    if (espnowOk) addPeer(espnowPeer);
 }
 
 const char* radioModeName() { return radioMode == RADIO_NRF24 ? "nRF24" : "ESP-NOW"; }
@@ -370,19 +406,12 @@ const uint8_t adcPins[6] = {
 };
 const int chMap[6] = { 0, 1, 2, 3, 8, 9 };
 
-// EMA (exponential moving average) filter — one ADC read per call instead
-// of ADC_SAMPLES blocking reads, with smoothing equivalent via persistent state.
-// alpha=0.3 gives similar settling behaviour to an 8-sample average but with
-// 1/8th the blocking time per call.
-static uint16_t emaState[6] = {0,0,0,0,0,0}; // indexed same as adcPins[]
-static bool     emaInit[6]  = {false,false,false,false,false,false};
+// EMA filter — one ADC read per call instead of several blocking ones.
+static uint16_t emaState[6]; // indexed same as adcPins[]
+static bool     emaInit[6];
 
-uint16_t readADCSmooth(uint8_t pin) {
-    // Find which axis slot this pin belongs to (adcPins[] is small, linear scan is fine)
-    uint8_t idx = 0;
-    for (uint8_t i = 0; i < 6; i++) if (adcPins[i] == pin) { idx = i; break; }
-
-    uint16_t raw = analogRead(pin);
+uint16_t readADCSmooth(uint8_t idx) {
+    uint16_t raw = analogRead(adcPins[idx]);
     if (!emaInit[idx]) { emaState[idx] = raw; emaInit[idx] = true; return raw; }
 
     const float ALPHA = 0.3f;
@@ -394,13 +423,13 @@ uint16_t adcToUs(uint16_t raw, const AxisCal& cal) {
     const uint16_t DEAD = 40; // ADC counts dead zone around centre (~1% of range)
     int32_t offset = (int32_t)raw - (int32_t)cal.centre;
     if (abs(offset) < DEAD) return CH_MID; // snap to centre
-    uint16_t us;
+    long us; // signed: a reading below minVal must clamp to CH_MIN, not wrap to CH_MAX
     if (raw < cal.centre) {
         us = map(raw, cal.minVal, cal.centre - DEAD, CH_MIN, CH_MID);
     } else {
         us = map(raw, cal.centre + DEAD, cal.maxVal, CH_MID, CH_MAX);
     }
-    us = constrain(us, CH_MIN, CH_MAX);
+    us = constrain(us, (long)CH_MIN, (long)CH_MAX);
     return cal.reversed ? (CH_MIN + CH_MAX - us) : us;
 }
 
@@ -421,10 +450,12 @@ uint16_t applyRate(uint16_t us, uint8_t rateVal) {
     return (uint16_t)constrain(scaled, CH_MIN, CH_MAX);
 }
 
+CalibState calibState = CALIB_IDLE;
+
 void readAnalog() {
     ModelProfile& m = models[activeModel];
     for (int i = 0; i < 6; i++) {
-        uint16_t raw = readADCSmooth(adcPins[i]);
+        uint16_t raw = readADCSmooth(i);
         uint16_t us  = adcToUs(raw, m.axCal[i]);
         // Apply expo and rate to first 4 axes (AIL/ELE/THR/RUD)
         if (i < 4) {
@@ -438,6 +469,10 @@ void readAnalog() {
         channels[chMap[i]] = us;
     }
     applyMixer(m.mixerType);
+    // Sticks go to full throw during calibration: hold throttle at idle until the screen is left.
+    // (Not left to RX failsafe: its 1000us is full reverse on a reversing car ESC.)
+    if (calibState != CALIB_IDLE)
+        channels[CH_THROTTLE] = (m.type == MODEL_CAR) ? CH_MID : CH_THROTTLE_MIN;
 }
 
 // Simple fixed-wing mixer presets. Runs after readAnalog() has populated
@@ -477,15 +512,6 @@ void applyMixer(MixerType mix) {
 // =============================================================================
 // SWITCH INPUT
 // =============================================================================
-uint16_t readSw3(uint8_t pA, uint8_t pB) {
-    bool a = !digitalRead(pA), b = !digitalRead(pB);
-    if  (a && !b) return CH_MIN;
-    if (!a && !b) return CH_MID;
-    if (!a &&  b) return CH_MAX;
-    return CH_MID;
-}
-uint16_t readSw2(uint8_t p) { return !digitalRead(p) ? CH_MAX : CH_MIN; }
-
 void readSwitches() {
     auto pcf3 = [](uint8_t bA, uint8_t bB) -> uint16_t {
         bool a = pcfPin(bA), b = pcfPin(bB);
@@ -498,7 +524,10 @@ void readSwitches() {
         return pcfPin(bit) ? (uint16_t)CH_MAX : (uint16_t)CH_MIN;
     };
     channels[4] = pcf3(PCF_SW3A_A, PCF_SW3A_B);
-    channels[5] = pcf3(PCF_SW3B_A, PCF_SW3B_B);
+    // Flaperon repurposes CH6 as the 2nd aileron output (written by applyMixer at 50 Hz).
+    // Don't overwrite it here at 100 Hz or the value sent flips between mixer and switch.
+    if (models[activeModel].mixerType != MIXER_FLAPERON)
+        channels[5] = pcf3(PCF_SW3B_A, PCF_SW3B_B);
     channels[6] = pcf2(PCF_SW_ARM);
     channels[7] = pcf2(PCF_SW_RTH);
 }
@@ -519,6 +548,7 @@ const uint32_t DEBOUNCE_MS  = 10;  // 10ms — tighter debounce for PCF8575
 const uint32_t REPEAT_DELAY = 300; // 300ms before repeat starts
 const uint32_t REPEAT_MS    = 80;  // 80ms between repeats — snappier scrolling
 BtnEvent       btnPending   = BTN_NONE;
+UiState        uiState      = UI_HOME;
 
 void pollButtons() {
     uint32_t now = millis();
@@ -537,9 +567,11 @@ void pollButtons() {
                 btns[i].lastRepeat = now;
                 if (btnPending == BTN_NONE) btnPending = btnEvents[i];
             } else {
-                // Held — repeat fire for Up/Down/Right only
+                // Held — repeat fire for Up/Down/Right only. No Up/Down repeat on the
+                // Models screen: holding them there is the copy/reset chord.
                 BtnEvent ev = btnEvents[i];
-                bool canRepeat = (ev == BTN_UP || ev == BTN_DOWN || ev == BTN_RIGHT);
+                bool canRepeat = (ev == BTN_RIGHT) ||
+                                 ((ev == BTN_UP || ev == BTN_DOWN) && uiState != UI_MODELS);
                 if (canRepeat && btnPending == BTN_NONE) {
                     uint32_t held = now - btns[i].pressStart;
                     if (held >= REPEAT_DELAY &&
@@ -560,78 +592,33 @@ void pollButtons() {
 // =============================================================================
 // BUZZER
 // =============================================================================
-// Non-blocking beep — fire and forget, runs via buzzTick() in main loop
-struct BuzzQueue {
-    uint8_t  count;
-    uint8_t  done;
-    bool     phase;   // true=on false=gap
-    uint32_t endMs;
-    uint16_t onMs;
-    uint16_t offMs;
-} bq = {0, 0, false, 0, 80, 80};
+// Non-blocking — fire and forget, advanced by pulseTick() in loop().
+// Vibro is for battery/throttle/connection alerts only, not menu navigation.
+Pulser buzzer = { PCF_BUZZER };
+Pulser vibro  = { PCF_VIBRO };
+
+void pulseStart(Pulser& p, uint8_t count, uint16_t onMs, uint16_t offMs) {
+    p.count = count;
+    p.onMs  = onMs;
+    p.offMs = offMs;
+    p.on    = true;
+    p.endMs = millis() + onMs;
+    pcfSetPin(p.pin, true);
+}
+
+void pulseTick(Pulser& p, uint32_t now) {
+    if (p.count == 0 || (int32_t)(now - p.endMs) < 0) return;
+    if (p.on) p.count--;
+    p.on = !p.on;
+    pcfSetPin(p.pin, p.on && p.count);
+    p.endMs = now + (p.on ? p.onMs : p.offMs);
+}
 
 void beep(uint8_t count = 1, uint16_t onMs = 80, uint16_t offMs = 80) {
-    bq.count  = count;
-    bq.done   = 0;
-    bq.onMs   = onMs;
-    bq.offMs  = offMs;
-    bq.phase  = true;
-    bq.endMs  = millis() + onMs;
-    buzzOn();
+    pulseStart(buzzer, count, onMs, offMs);
 }
-
-void buzzTick(uint32_t now) {
-    if (bq.count == 0 || now < bq.endMs) return;
-    if (bq.phase) {
-        // End of ON phase
-        buzzOff();
-        bq.phase = false;
-        bq.done++;
-        if (bq.done >= bq.count) { bq.count = 0; return; }
-        bq.endMs = now + bq.offMs;
-    } else {
-        // End of OFF gap — next beep
-        buzzOn();
-        bq.phase = true;
-        bq.endMs = now + bq.onMs;
-    }
-}
-
-// Non-blocking vibromotor pulses — same pattern as buzzTick().
-// Used for battery/throttle/connection alerts only — NOT menu navigation,
-// since vibro motors have slower mechanical response than a piezo buzzer.
-struct VibroQueue {
-    uint8_t  count;
-    uint8_t  done;
-    bool     phase;
-    uint32_t endMs;
-    uint16_t onMs;
-    uint16_t offMs;
-} vq = {0, 0, false, 0, 150, 100};
-
 void vibrate(uint8_t count = 1, uint16_t onMs = 150, uint16_t offMs = 100) {
-    vq.count  = count;
-    vq.done   = 0;
-    vq.onMs   = onMs;
-    vq.offMs  = offMs;
-    vq.phase  = true;
-    vq.endMs  = millis() + onMs;
-    vibroOn();
-}
-
-void vibroTick(uint32_t now) {
-    if (vq.count == 0 || now < vq.endMs) return;
-    if (vq.phase) {
-        vibroOff();
-        vq.phase = false;
-        vq.done++;
-        if (vq.done >= vq.count) { vq.count = 0; return; }
-        vq.endMs = now + vq.offMs;
-    } else {
-        vibroOn();
-        vq.phase = true;
-        vq.endMs = now + vq.onMs;
-    }
+    pulseStart(vibro, count, onMs, offMs);
 }
 
 // =============================================================================
@@ -678,11 +665,18 @@ void onEspNowSend(const wifi_tx_info_t* info, esp_now_send_status_t status) {
 // Forward declaration
 void onPairAckReceived(const uint8_t* mac);
 
+// The ESP-NOW receive callback runs on the Wi-Fi task and must stay short: it only records
+// the ACK here. loop() (Core 1) calls onPairAckReceived() to do the NVS write, peer swap,
+// esp_now_send and beep.
+static volatile bool pairAckPending = false;
+static uint8_t       pendingPairMac[6] = {0};
+
 // Called when any ESP-NOW packet is received
 void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* rawData, int len) {
     if (len < 1) return;
     PktType type = (PktType)rawData[0];
     if (type == PTYPE_TELEMETRY && len >= (int)sizeof(TelemetryPkt)) {
+        if (memcmp(info->src_addr, espnowPeer, 6) != 0) return; // only this model's receiver
         const TelemetryPkt* tp = (const TelemetryPkt*)rawData;
         telem.rssi      = tp->rssi;
         telem.lq        = tp->lq;
@@ -690,27 +684,26 @@ void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* rawData, int l
         telem.rxArmed   = tp->rxArmed;
         telem.lastRxMs  = millis();
         telem.fresh     = true;
-        radioLinked     = true;
-        linkQuality     = tp->lq;
         return;
     }
-    if (type == PTYPE_PAIR_ACK && pairState == PAIR_SEARCHING && len >= 7) {
-        // Receiver replied — save its MAC
-        memcpy(pairedMac, rawData + 1, 6);
-        onPairAckReceived(pairedMac);
+    if (type == PTYPE_PAIR_ACK && pairState == PAIR_SEARCHING && !pairAckPending && len >= 7) {
+        // Receiver replied — just record its MAC; loop() finishes pairing
+        memcpy(pendingPairMac, rawData + 1, 6);
+        pairAckPending = true;
     }
 }
 
-void onPairAckReceived(const uint8_t* mac) {
+void onPairAckReceived(const uint8_t* macIn) {
+    uint8_t mac[6];
+    memcpy(mac, macIn, 6);
+    memcpy(pairedMac, mac, 6);
+    // Swap peer under sharedMux so radioTask is never mid-esp_now_send to the old peer
+    xSemaphoreTake(sharedMux, portMAX_DELAY);
     // Save MAC to active model
     memcpy(models[activeModel].espnowPeer, mac, 6);
     memcpy(espnowPeer, mac, 6);
-    // Re-register peer with actual MAC
-    if (esp_now_is_peer_exist(mac)) esp_now_del_peer(mac);
-    esp_now_peer_info_t peer = {};
-    memcpy(peer.peer_addr, mac, 6);
-    peer.channel = ESPNOW_CHANNEL; peer.encrypt = false;
-    esp_now_add_peer(&peer);
+    addPeer(mac);
+    xSemaphoreGive(sharedMux);
     // Send PAIR_DONE to receiver
     EspNowPkt pkt;
     pkt.type = PTYPE_PAIR_DONE;
@@ -726,13 +719,13 @@ void onPairAckReceived(const uint8_t* mac) {
 
 bool espnowInit() {
     WiFi.mode(WIFI_STA);
+    esp_wifi_set_ps(WIFI_PS_NONE);                                    // no modem power-save: lowest latency
+    esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);      // explicit, must match the RX
     if (esp_now_init() != ESP_OK) { Serial.println("[ESPNOW] Failed"); return false; }
     esp_now_register_send_cb(onEspNowSend);
     esp_now_register_recv_cb(onEspNowRecv);
-    esp_now_peer_info_t peer = {};
-    memcpy(peer.peer_addr, espnowPeer, 6);
-    peer.channel = ESPNOW_CHANNEL; peer.encrypt = false;
-    esp_now_add_peer(&peer);
+    addPeer(BROADCAST_MAC); // always needed, or PAIR_REQ can't be sent from a paired model
+    addPeer(espnowPeer);
     Serial.println("[ESPNOW] OK");
     return true;
 }
@@ -742,6 +735,9 @@ void espnowSend() {
     static uint8_t  espTxSeq = 0;
     static uint8_t  espLq[10] = {0};
     static uint8_t  espLi     = 0;
+
+    // Never broadcast channel data: every receiver paired to this TX would obey it.
+    if (memcmp(espnowPeer, BROADCAST_MAC, 6) == 0) { radioLinked = false; linkQuality = 0; return; }
 
     EspNowDataPkt pkt;
     pkt.type     = PTYPE_DATA;
@@ -782,8 +778,7 @@ void pairingTick() {
     pkt.type = PTYPE_PAIR_REQ;
     uint8_t selfMac[6]; esp_read_mac(selfMac, ESP_MAC_WIFI_STA);
     memcpy(pkt.mac, selfMac, 6);
-    uint8_t broadcast[6] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
-    esp_now_send(broadcast, (uint8_t*)&pkt, PAIR_PKT_SIZE);
+    esp_now_send(BROADCAST_MAC, (uint8_t*)&pkt, PAIR_PKT_SIZE);
 }
 
 void switchRadioMode(RadioMode m) {
@@ -812,21 +807,12 @@ static uint32_t lastBuzzMs       = 0;
 static uint32_t lastConnLostMs   = 0; // throttles repeated lost-connection alerts
 static bool     wasLinked         = false; // tracks link state for edge detection
 
-// Throttle warning — shown on home screen
-bool throttleWarning() {
-    // For airplane/drone/heli: warn if throttle is not at minimum (bottom) when arming.
-    // For car: throttle center (1500µs) = stopped, so warn if not near center instead.
-    static bool wasArmed = false;
-    bool armed = channels[6] > 1700;
-    if (armed && !wasArmed) {
-        wasArmed = true;
-        bool isCar = (models[activeModel].type == MODEL_CAR);
-        return isCar
-            ? (abs((int)channels[2] - (int)CH_MID) > 100)  // car: must be near center
-            : ((int)channels[2] > (int)(CH_THROTTLE_MIN + 100));  // others: must be at bottom
-    }
-    if (!armed) wasArmed = false;
-    return false;
+// True when throttle is outside the safe "idle" zone. Cars idle at centre (1500us, stopped);
+// every other model type idles at minimum. `margin` is the allowed deviation in us.
+bool throttleOutOfSafeZone(int margin) {
+    int thr = (int)channels[CH_THROTTLE];
+    if (models[activeModel].type == MODEL_CAR) return abs(thr - (int)CH_MID) > margin;
+    return thr > (int)CH_THROTTLE_MIN + margin;
 }
 
 void simSend() {
@@ -908,22 +894,19 @@ const uint8_t SETTINGS_COUNT = 4;
 
 void saveSettings() {
     prefs.begin("rc_settings", false);
-    prefs.putInt("contrast",  settings[0].value);
+    prefs.putInt("lcdContr",  settings[0].value);
     prefs.putInt("backlight", settings[1].value);
     prefs.putInt("battWarn",  settings[2].value);
     prefs.putInt("battCrit",  settings[3].value);
-    prefs.putUChar("radioMode", (uint8_t)radioMode);
     prefs.end();
-    modelsSave(); // also save models when settings change
 }
 
 void loadSettings() {
     prefs.begin("rc_settings", true);
-    settings[0].value = prefs.getInt("contrast",  255);
+    settings[0].value = prefs.getInt("lcdContr",  60);
     settings[1].value = prefs.getInt("backlight", 200);
     settings[2].value = prefs.getInt("battWarn",  (int)(BATT_WARN_V * 10));
     settings[3].value = prefs.getInt("battCrit",  (int)(BATT_CRIT_V * 10));
-    radioMode = (RadioMode)prefs.getUChar("radioMode", 0);
     prefs.end();
     battWarnV = settings[2].value / 10.0f;
     battCritV = settings[3].value / 10.0f;
@@ -943,13 +926,12 @@ void applySetting(uint8_t idx) {
         settings[3].value = settings[2].value - 2;
         battCritV = settings[3].value / 10.0f;
     }
-    saveSettings();
+    // No NVS write here: this runs on every +/- step. Saved once when edit mode exits.
 }
 
 // =============================================================================
 // CALIBRATION
 // =============================================================================
-CalibState calibState  = CALIB_IDLE;
 uint32_t   calibStart  = 0;
 uint16_t   calibMin[6], calibMax[6], calibCentre[6];
 const uint32_t CALIB_EXTREME_MS = 4000; // 4s to move sticks to extremes
@@ -963,35 +945,53 @@ void calibStep() {
     // Called every 20ms while calibrating — track min/max during extreme phase
     if (calibState != CALIB_EXTREME) return;
     for (int i = 0; i < 6; i++) {
-        uint16_t raw = readADCSmooth(adcPins[i]);
+        uint16_t raw = readADCSmooth(i);
         if (raw < calibMin[i]) calibMin[i] = raw;
         if (raw > calibMax[i]) calibMax[i] = raw;
     }
 }
 
+bool calibrating() { return calibState == CALIB_CENTER || calibState == CALIB_EXTREME; }
+
+// An axis is usable only if it moved well clear of the captured centre on both sides.
+// Without this, pressing OK without moving a stick maps low stick to FULL output.
+bool calibAxisMoved(uint8_t i) {
+    const int MIN_SIDE = 200; // ADC counts, 5x the centre dead zone
+    return calibCentre[i] - calibMin[i] >= MIN_SIDE && calibMax[i] - calibCentre[i] >= MIN_SIDE;
+}
+
 void calibConfirm() {
     if (calibState == CALIB_CENTER) {
         // Save centre values
+        xSemaphoreTake(sharedMux, portMAX_DELAY);
         for (int i = 0; i < 6; i++) {
-            calibCentre[i] = readADCSmooth(adcPins[i]);
+            calibCentre[i] = readADCSmooth(i);
             calibMin[i]    = calibCentre[i]; // init min/max to centre
             calibMax[i]    = calibCentre[i];
         }
         calibState = CALIB_EXTREME;
         calibStart = millis();
+        xSemaphoreGive(sharedMux);
         Serial.println("[CAL] Move sticks to ALL extremes, press OK when done");
     } else if (calibState == CALIB_EXTREME) {
+        for (int i = 0; i < 4; i++) { // the 4 gimbal axes are mandatory
+            if (!calibAxisMoved(i)) {
+                calibState = CALIB_FAILED;
+                beep(2, 200, 100);
+                return;
+            }
+        }
         // Apply calibration to active model only
+        xSemaphoreTake(sharedMux, portMAX_DELAY);
         for (int i = 0; i < 6; i++) {
+            if (!calibAxisMoved(i)) continue; // untouched pot keeps its old calibration
             models[activeModel].axCal[i].minVal  = max((int)calibMin[i]-20, 0);
             models[activeModel].axCal[i].maxVal  = min((int)calibMax[i]+20, ADC_MAX);
             models[activeModel].axCal[i].centre  = calibCentre[i];
         }
-        calibState = CALIB_DONE;      // update state BEFORE saving (avoids blocking during active calib)
-        Serial.println("[CAL] Saving calibration...");
-        yield();                       // feed watchdog before NVS write
-        modelSaveActive();             // save only active slot, not all 4
-        yield();                       // feed watchdog after NVS write
+        calibState = CALIB_DONE;
+        xSemaphoreGive(sharedMux);
+        modelSaveActive(); // NVS write outside the lock
         beep(3, 50, 50);
         Serial.println("[CAL] Calibration saved");
     }
@@ -1000,10 +1000,10 @@ void calibConfirm() {
 // =============================================================================
 // UI STATE
 // =============================================================================
-UiState uiState      = UI_HOME;
 int8_t  menuCursor   = 0;
 int8_t  menuOffset   = 0; // scroll offset for menu
 int8_t  modelCursor  = 0;
+ConfirmAction modelConfirm = CONFIRM_NONE; // pending copy/reset on the Models screen
 int8_t  settingCursor   = 0;
 bool    settingEditMode = false;
 
@@ -1016,6 +1016,7 @@ bool    axisReverseDirty = false; // tracks unsaved axis-reverse toggles   // ch
 // Character set for name editing
 const char CHARSET[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
 const uint8_t CHARSET_LEN = sizeof(CHARSET) - 1;
+const int     NAME_EDIT_MAX = 12; // fits the editor row; name[] holds 15
 
 uint8_t charToIdx(char ch) {
     for (uint8_t i = 0; i < CHARSET_LEN; i++)
@@ -1033,14 +1034,6 @@ const uint8_t MENU_VISIBLE   = 4; // items visible at once (with 6x10 font)
 // =============================================================================
 // DRAW HELPERS
 // =============================================================================
-
-// Draw inverted XBM bitmap (bitmaps have 0=dark, 1=light — opposite of U8g2 default)
-void drawModelBitmap(uint8_t x, uint8_t y, const unsigned char* pgmBmp) {
-    // Invert into stack buffer then draw normally
-    uint8_t buf[72];
-    for (uint8_t i = 0; i < 72; i++) buf[i] = ~pgm_read_byte(&pgmBmp[i]);
-    display->drawXBMP(x, y, 24, 24, pgmBmp);
-}
 
 void drawStatusBar() {
     // White background
@@ -1092,28 +1085,11 @@ void drawBar(uint8_t x,uint8_t y,uint8_t w,uint8_t h,float pct) {
 // ── Model type icons ─────────────────────────────────────────────────────────
 void drawModelIcon(uint8_t x, uint8_t y, ModelType t) {
     switch (t) {
-        case MODEL_AIRPLANE: drawModelBitmap(x, y, epd_bitmap_plane); break;
-        case MODEL_CAR:      drawModelBitmap(x, y, epd_bitmap_sedan); break;
-        case MODEL_HELI:     drawModelBitmap(x, y, epd_bitmap_heli); break;
-        case MODEL_DRONE:    drawModelBitmap(x, y, epd_bitmap_drone); break;
+        case MODEL_AIRPLANE: display->drawXBMP(x, y, 24, 24, epd_bitmap_plane); break;
+        case MODEL_CAR:      display->drawXBMP(x, y, 24, 24, epd_bitmap_sedan); break;
+        case MODEL_HELI:     display->drawXBMP(x, y, 24, 24, epd_bitmap_heli); break;
+        case MODEL_DRONE:    display->drawXBMP(x, y, 24, 24, epd_bitmap_drone); break;
     }
-}
-
-// ── Stick position box ────────────────────────────────────────────────────────
-// xCh = horizontal channel index, yCh = vertical channel index (Y inverted)
-void drawStickBox(uint8_t bx, uint8_t by, uint8_t sz, uint8_t xCh, uint8_t yCh) {
-    display->drawFrame(bx, by, sz, sz);
-    // Centre cross (subtle)
-    uint8_t mid = sz / 2;
-    display->drawPixel(bx + mid, by + mid - 1);
-    display->drawPixel(bx + mid, by + mid + 1);
-    display->drawPixel(bx + mid - 1, by + mid);
-    display->drawPixel(bx + mid + 1, by + mid);
-    // Dot position
-    uint8_t dotX = (uint8_t)map(channels[xCh], CH_MIN, CH_MAX, 1, sz-2);
-    uint8_t dotY = (uint8_t)map(channels[yCh], CH_MAX, CH_MIN, 1, sz-2); // inverted
-    // 3x3 filled dot
-    display->drawBox(bx + dotX - 1, by + dotY - 1, 3, 3);
 }
 
 // ── Switch state helpers ──────────────────────────────────────────────────────
@@ -1274,15 +1250,20 @@ void drawHome() {
     }
     {
         bool isCar = (models[activeModel].type == MODEL_CAR);
-        bool thrBad = isCar
-            ? (channels[6] > 1700 && abs((int)channels[2] - (int)CH_MID) > 150)
-            : (channels[6] > 1700 && (int)channels[2] > (int)(CH_THROTTLE_MIN + 150));
+        bool thrBad = channels[6] > 1700 && throttleOutOfSafeZone(150);
         if (thrBad) {
             display->drawBox(29, 42, 70, 7);
             display->setDrawColor(0);
             display->drawStr(35, 48, isCar ? "THR NOT CTR!" : "THR HIGH!");
             display->setDrawColor(1);
         }
+    }
+    // PCF8575 lost: switch/button values are frozen at their last good state
+    if (pcfFault) {
+        display->drawBox(29, 42, 70, 7);
+        display->setDrawColor(0);
+        display->drawStr(35, 48, "SWITCH I/O ERR");
+        display->setDrawColor(1);
     }
 
     display->sendBuffer();
@@ -1317,6 +1298,17 @@ void drawModels() {
     display->clearBuffer();
     drawBreadcrumb("Models");
     display->setFont(u8g2_font_5x7_tr);
+    if (modelConfirm != CONFIRM_NONE) {
+        char l[32];
+        snprintf(l, sizeof(l), modelConfirm == CONFIRM_COPY ? "Copy active to slot %d?" : "Reset slot %d?",
+                 modelCursor + 1);
+        display->drawStr(2, 26, l);
+        snprintf(l, sizeof(l), "Lose: %s", models[modelCursor].name); // what gets overwritten
+        display->drawStr(2, 38, l);
+        display->drawStr(2, 56, "OK = yes   Back = no");
+        display->sendBuffer();
+        return;
+    }
     for (uint8_t i = 0; i < MODEL_COUNT; i++) {
         uint8_t y = 20 + i*12;
         bool sel     = (i == (uint8_t)modelCursor);
@@ -1332,8 +1324,7 @@ void drawModels() {
         display->setDrawColor(1);
     }
     display->setFont(u8g2_font_4x6_tr);
-    display->setFont(u8g2_font_4x6_tr);
-    display->drawStr(2,63,"OK=use  Rt=edit  Up+OK=copy  Dn+OK=del");
+    display->drawStr(2,63,"Rt=edit Up+OK=copy Dn+OK=del");
     display->sendBuffer();
 }
 
@@ -1369,7 +1360,7 @@ void drawAxisReverse() {
     display->setFont(u8g2_font_5x7_tr);
     const char* axNames[] = {"Aileron","Elevator","Throttle","Rudder","Pot A","Pot B"};
     for (uint8_t i = 0; i < 6; i++) {
-        uint8_t y = 22 + i * 9;
+        uint8_t y = 18 + i * 9;
         bool rev = models[activeModel].axCal[i].reversed;
         bool sel = (i == (uint8_t)settingCursor);
         if (sel) {
@@ -1381,7 +1372,7 @@ void drawAxisReverse() {
         display->setDrawColor(1);
     }
     display->setFont(u8g2_font_4x6_tr);
-    display->drawStr(2, 63, "OK toggle  Back save");
+    display->drawStr(80, 8, "OK=flip");
     display->sendBuffer();
 }
 
@@ -1448,14 +1439,14 @@ void drawRates() {
     display->drawHLine(0, 20, 58);
 
     for (uint8_t i = 0; i < 4; i++) {
-        uint8_t y   = 27 + i * 9;
+        uint8_t y   = 26 + i * 7;
         bool    sel = (i == (uint8_t)settingCursor);
         if (sel && !settingEditMode) {
-            display->drawBox(0, y-6, 57, 8);
+            display->drawBox(0, y-6, 57, 7);
             display->setDrawColor(0);
         } else if (sel && settingEditMode) {
             // Edit mode — dashed border
-            display->drawFrame(0, y-6, 57, 8);
+            display->drawFrame(0, y-6, 57, 7);
         }
         char buf[20];
         snprintf(buf, sizeof(buf), "%-3s %3d%% %3d%%",
@@ -1465,13 +1456,13 @@ void drawRates() {
     }
 
     // Freq row
-    uint8_t fy = 27 + 4 * 9;
+    uint8_t fy = 26 + 4 * 7;
     bool freqSel = (settingCursor == 4);
     if (freqSel && !settingEditMode) {
-        display->drawBox(0, fy-6, 57, 8);
+        display->drawBox(0, fy-6, 57, 7);
         display->setDrawColor(0);
     } else if (freqSel && settingEditMode) {
-        display->drawFrame(0, fy-6, 57, 8);
+        display->drawFrame(0, fy-6, 57, 7);
     }
     char fbuf[16];
     snprintf(fbuf, sizeof(fbuf), "TX  %3dHz", m.txFreqHz);
@@ -1623,6 +1614,10 @@ void drawCalibrate() {
             display->drawStr(2,58,"OK = done");
             break;
         }
+        case CALIB_FAILED:
+            display->drawStr(2,28,"Sticks not moved!");
+            display->drawStr(2,42,"OK = try again");
+            break;
         case CALIB_DONE:
             display->drawStr(2,28,"Calibration saved!");
             display->drawStr(2,42,"OK = back to menu");
@@ -1640,7 +1635,7 @@ void drawSettings() {
         drawBreadcrumb("Settings");
     }
     for (uint8_t i=0;i<SETTINGS_COUNT;i++) {
-        uint8_t y=22+i*18;
+        uint8_t y=22+i*10;
         bool sel=(i==(uint8_t)settingCursor);
         if (sel) {
             if (settingEditMode) {
@@ -1724,7 +1719,7 @@ void drawAbout() {
     display->clearBuffer();
     drawBreadcrumb("About");
     display->setFont(u8g2_font_5x7_tr);
-    display->drawStr(0,22,"RC Transmitter v3.1");
+    display->drawStr(0,22,"RC Transmitter " FW_VERSION);
     char l[28];
     snprintf(l,sizeof(l),"Chip:  %s",ESP.getChipModel());     display->drawStr(0,32,l);
     snprintf(l,sizeof(l),"Flash: %dMB",(int)(ESP.getFlashChipSize()>>20)); display->drawStr(0,42,l);
@@ -1761,7 +1756,7 @@ void drawModelEdit() {
 
         uint8_t nx = 38;
 
-        for (uint8_t i = 0; i < 10 && nameBuf[i]; i++) {
+        for (uint8_t i = 0; i < 13 && nameBuf[i]; i++) {
             char ch[2] = { nameBuf[i], 0 };
 
             if (i == nameCursor) {
@@ -1950,43 +1945,51 @@ void handleInput(BtnEvent evt) {
             break;
 
         case UI_MODELS: {
-            static bool upHeld = false, downHeld = false;
-            if (evt==BTN_UP)   { modelCursor=(modelCursor+MODEL_COUNT-1)%MODEL_COUNT; upHeld=true; downHeld=false; }
-            if (evt==BTN_DOWN) { modelCursor=(modelCursor+1)%MODEL_COUNT; downHeld=true; upHeld=false; }
-            if (evt==BTN_BACK) { uiState=UI_MENU; upHeld=downHeld=false; }
+            if (modelConfirm != CONFIRM_NONE) {
+                if (evt==BTN_OK) {
+                    if (modelConfirm == CONFIRM_COPY) {
+                        // Copy: duplicate active model into this slot
+                        models[modelCursor] = models[activeModel];
+                        snprintf(models[modelCursor].name, 16, "Copy %d", modelCursor+1);
+                        modelsSave(); beep(2,40,40);
+                    } else {
+                        // Remove: reset slot to default
+                        xSemaphoreTake(sharedMux, portMAX_DELAY);
+                        modelDefault(modelCursor);
+                        if (activeModel==modelCursor) { activeModel=0; modelApply(); }
+                        xSemaphoreGive(sharedMux);
+                        modelsSave(); beep(3,30,30);
+                    }
+                    modelConfirm = CONFIRM_NONE;
+                } else if (evt==BTN_BACK) {
+                    modelConfirm = CONFIRM_NONE;
+                }
+                break;
+            }
+            if (evt==BTN_UP)   modelCursor=(modelCursor+MODEL_COUNT-1)%MODEL_COUNT;
+            if (evt==BTN_DOWN) modelCursor=(modelCursor+1)%MODEL_COUNT;
+            if (evt==BTN_BACK) uiState=UI_MENU;
             if (evt==BTN_OK) {
-                if (upHeld) {
-                    // Copy: duplicate active model into this slot
-                    uint8_t src = activeModel;
-                    models[modelCursor] = models[src];
-                    snprintf(models[modelCursor].name, 16, "Copy %d", modelCursor+1);
-                    modelsSave(); beep(2,40,40);
-                    upHeld=false;
-                } else if (downHeld) {
-                    // Remove: reset slot to default
-                    snprintf(models[modelCursor].name, 16, "Model %d", modelCursor+1);
-                    models[modelCursor].type      = MODEL_AIRPLANE;
-                    models[modelCursor].radioMode = RADIO_NRF24;
-                    for (int i=0;i<6;i++) models[modelCursor].axCal[i]={0,ADC_MAX/2,ADC_MAX,false};
-                    models[modelCursor].axCal[1].reversed=true;
-                    for (int i=0;i<4;i++){models[modelCursor].expo[i]=0;models[modelCursor].rate[i]=100;}
-                    models[modelCursor].txFreqHz=50;
-                    models[modelCursor].mixerType=MIXER_NONE;
-                    for (int i=0;i<10;i++) models[modelCursor].chRemap[i]=i;
-                    if (activeModel==modelCursor) activeModel=0;
-                    modelsSave(); beep(3,30,30);
-                    downHeld=false;
+                // Chords use the live button state (btns[0]=Up, btns[1]=Down), never a
+                // latch from earlier navigation.
+                if (btns[0].pressed) {
+                    // Copying the active model onto itself would only rename it
+                    if (modelCursor != activeModel) modelConfirm = CONFIRM_COPY;
+                } else if (btns[1].pressed) {
+                    modelConfirm = CONFIRM_RESET;
                 } else {
                     // Activate
+                    xSemaphoreTake(sharedMux, portMAX_DELAY);
                     activeModel=modelCursor;
-                    modelApply(); modelsSave();
-                    beep(1,60,0); uiState=UI_MENU;
+                    modelApply();
+                    xSemaphoreGive(sharedMux);
+                    modelsSave(); beep(1,60,0); uiState=UI_MENU;
                 }
             }
             if (evt==BTN_RIGHT) {
                 editModelIdx=modelCursor; editField=0;
                 editFieldMode=false; nameCursor=0;
-                uiState=UI_MODEL_EDIT; upHeld=downHeld=false;
+                uiState=UI_MODEL_EDIT;
             }
             break;
         }
@@ -2000,7 +2003,7 @@ void handleInput(BtnEvent evt) {
                 if (evt==BTN_DOWN) editField = (editField + 1) % EDIT_FIELD_COUNT;
                 if (evt==BTN_OK) {
                     editFieldMode = true;
-                    if (editField == 0) nameCursor = strlen(em.name);
+                    if (editField == 0) nameCursor = min((int)strlen(em.name), NAME_EDIT_MAX - 1);
                     beep(1,30,0);
                 }
                 if (evt==BTN_BACK) {
@@ -2026,7 +2029,7 @@ void handleInput(BtnEvent evt) {
                         else em.name[nameCursor] = CHARSET[idx];
                     } else if (evt==BTN_RIGHT) {
                         // Advance cursor
-                        if (nameCursor < 14) nameCursor++;
+                        if (nameCursor < len && nameCursor < NAME_EDIT_MAX - 1) nameCursor++;
                     } else if (evt==BTN_BACK) {
                         if (nameCursor > 0) nameCursor--;
                         else { editFieldMode = false; }
@@ -2039,7 +2042,7 @@ void handleInput(BtnEvent evt) {
                     if (evt==BTN_UP || evt==BTN_RIGHT)
                         em.type = (ModelType)((em.type + 1) % 4);
                     if (evt==BTN_DOWN)
-                        em.type = (ModelType)((em.type + 2) % 4);
+                        em.type = (ModelType)((em.type + 3) % 4);
                     if (evt==BTN_OK || evt==BTN_BACK) {
                         editFieldMode = false;
                         beep(1,30,0);
@@ -2121,7 +2124,7 @@ void handleInput(BtnEvent evt) {
                 uiState=UI_MENU;
             } else if (evt==BTN_RIGHT) {
                 switchRadioMode(radioMode==RADIO_NRF24 ? RADIO_ESPNOW : RADIO_NRF24);
-                saveSettings();
+                modelSaveActive(); // radio mode lives in the model
             } else if (evt==BTN_OK) {
                 simModeOn=!simModeOn;
                 beep(simModeOn?2:1,50,50);
@@ -2151,9 +2154,9 @@ void handleInput(BtnEvent evt) {
                 calibState=CALIB_IDLE;
                 uiState=UI_MENU;
             } else if (evt==BTN_OK) {
-                if (calibState==CALIB_IDLE) {
+                if (calibState==CALIB_IDLE || calibState==CALIB_FAILED) {
                     calibBegin();
-                } else if (calibState==CALIB_CENTER || calibState==CALIB_EXTREME) {
+                } else if (calibrating()) {
                     calibConfirm();
                 } else if (calibState==CALIB_DONE) {
                     calibState=CALIB_IDLE;
@@ -2181,6 +2184,7 @@ void handleInput(BtnEvent evt) {
                     applySetting(settingCursor);
                 } else if (evt==BTN_OK || evt==BTN_BACK) {
                     settingEditMode=false; beep(1,30,0);
+                    saveSettings(); // single NVS write for the whole edit
                 }
             }
             break;
@@ -2223,13 +2227,16 @@ void handleInput(BtnEvent evt) {
 void radioTask(void* /*pvParams*/) {
     uint32_t tInput = 0, tAdc = 0, tSend = 0;
 
+    esp_task_wdt_add(NULL); // if this task ever hangs, the TWDT reboots the TX
+
     for (;;) {
+        esp_task_wdt_reset();
         uint32_t now = millis();
 
         // ── PCF8575 + switch channels — 100 Hz ───────────────────────────────
         if (now - tInput >= 10) {
             tInput = now;
-            pcfRead(); // I2C — no mutex (see sharedMux comment above)
+            pcfRead(); // takes i2cMux itself
             xSemaphoreTake(sharedMux, portMAX_DELAY);
             readSwitches();    // writes channels[4..7] from pcfCache
             flightTimerTick(); // reads channels[6]
@@ -2265,17 +2272,17 @@ void radioTask(void* /*pvParams*/) {
 // SETUP
 // =============================================================================
 void setup() {
+    i2cMux    = xSemaphoreCreateMutex(); // before any Wire use — see i2cLock()
+    sharedMux = xSemaphoreCreateMutex();
     Serial.begin(115200);
     delay(500); // brief pause for Serial Monitor to attach
 
-    Serial.println("\n=== RC Transmitter v3.1 ===");
-
+    Serial.println("\n=== RC Transmitter " FW_VERSION " ===");
 
     ledcAttach(PIN_LCD_BL, 5000, 8);
 
     analogReadResolution(12);
     analogSetAttenuation(ADC_11db);
-
 
     // Load settings and models from NVS
     modelsDefault();
@@ -2283,7 +2290,6 @@ void setup() {
     modelApply(); // load active model's saved ESP-NOW peer MAC before espnowInit() runs
     loadSettings();
     ledcWrite(PIN_LCD_BL, settings[1].value);
-    radioMode = models[activeModel].radioMode;
 
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
     Wire.setClock(400000);
@@ -2306,7 +2312,7 @@ void setup() {
 
     display = new U8G2_ST7565_ERC12864_ALT_F_4W_SW_SPI(U8G2_R0, PIN_SPI_SCK, PIN_SPI_MOSI, PIN_LCD_CS, PIN_LCD_DC, U8X8_PIN_NONE);
     display->begin();
-    display->setContrast(60);
+    display->setContrast(settings[0].value); // restored from NVS by loadSettings()
     Serial.println("[INIT] Display OK");
 
     // Boot animation — expanding frame + title fade-in
@@ -2330,40 +2336,47 @@ void setup() {
 
     channelsInit();
 
-    // Throttle-low startup safety check — refuse to leave the boot screen
-    // normally if throttle stick is not at minimum. Prevents an accidental
-    // high-throttle arm immediately after power-on.
+    // Throttle startup safety check — don't start transmitting until the stick is at
+    // idle (minimum, or centre for cars).
     readAnalog();
-    if (channels[2] > (CH_THROTTLE_MIN + 100)) {
+    if (throttleOutOfSafeZone(100)) {
+        bool isCar = (models[activeModel].type == MODEL_CAR);
         display->clearBuffer();
         display->setFont(u8g2_font_6x10_tr);
         display->drawStr(4, 24, "THROTTLE NOT");
-        display->drawStr(4, 38, "AT MINIMUM!");
+        display->drawStr(4, 38, isCar ? "CENTERED!" : "AT MINIMUM!");
         display->setFont(u8g2_font_5x7_tr);
-        display->drawStr(4, 54, "Lower stick to continue");
+        display->drawStr(4, 54, isCar ? "Center stick to go on" : "Lower stick to go on");
         display->sendBuffer();
-        Serial.println("[SAFETY] Throttle high at boot — waiting for minimum");
-        while (true) {
+        Serial.println("[SAFETY] Throttle not at idle — waiting");
+        uint32_t lastBeepMs = 0;
+        while (throttleOutOfSafeZone(100)) {
+            uint32_t now = millis();
+            if (now - lastBeepMs >= 500) { lastBeepMs = now; beep(1, 100, 0); }
+            pulseTick(buzzer, now);
+            delay(20); // safety gate, not a hot path
             readAnalog();
-            if (channels[2] <= (CH_THROTTLE_MIN + 100)) break;
-            beep(1, 100, 0);
-            delay(400); // intentional — safety gate, not a hot path
         }
-        Serial.println("[SAFETY] Throttle confirmed low — continuing boot");
+        Serial.println("[SAFETY] Throttle at idle — continuing boot");
     }
 
-    beep(2); // non-blocking — continues via buzzTick() in loop
+    beep(2); // non-blocking — continues via pulseTick() in loop
     ledOn();
     Serial.printf("[INIT] Ready — Model:%s  Radio:%s  Heap:%luKB\n",
         models[activeModel].name, radioModeName(),
         (unsigned long)(ESP.getFreeHeap()/1024));
 
+    // Task watchdog: 3 s. Subscribes loop() here (setup runs in the loop task); radioTask
+    // subscribes itself. Idle-task monitoring is left off to match Arduino's defaults.
+    esp_task_wdt_config_t wdtCfg = { .timeout_ms = 3000, .idle_core_mask = 0, .trigger_panic = true };
+    esp_task_wdt_reconfigure(&wdtCfg);
+    esp_task_wdt_add(NULL);
+
     // Launch radio task on Core 0 — must be last, after all peripherals are ready
-    sharedMux = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore(
         radioTask,  // function
         "radio",    // task name
-        4096,       // stack bytes (ADC + I2C + SPI + ESP-NOW headroom)
+        6144,       // stack bytes (ADC + I2C + SPI + ESP-NOW + Serial.printf + USB HID headroom)
         nullptr,    // parameter
         2,          // priority (higher than loop's 1 — radio timing takes precedence)
         nullptr,    // handle (unused)
@@ -2377,23 +2390,32 @@ void setup() {
 // =============================================================================
 static uint32_t tBattery=0, tRender=0, tDebug=0;
 
+// Poll buttons and act on a press; any press also wakes the backlight.
+void handleButtons() {
+    pollButtons();
+    if (btnPending == BTN_NONE) return;
+    if (dimmed) { ledcWrite(PIN_LCD_BL, settings[1].value); dimmed = false; }
+    resetActivity();
+    handleInput(btnPending);
+    btnPending = BTN_NONE;
+}
+
 void loop() {
     uint32_t now = millis();
+    esp_task_wdt_reset();
 
-    buzzTick(now);  // advance non-blocking beep state machine
-    vibroTick(now); // advance non-blocking vibro state machine
-
-    pollButtons();
-    if (btnPending != BTN_NONE) {
-        // Any button press wakes backlight
-        if (dimmed) {
-    ledcWrite(PIN_LCD_BL, settings[1].value);
-            dimmed = false;
-        }
-        resetActivity();
-        handleInput(btnPending);
-        btnPending=BTN_NONE;
+    // Finish ESP-NOW pairing here (not in the Wi-Fi callback) — see onEspNowRecv()
+    if (pairAckPending) {
+        uint8_t m[6];
+        memcpy(m, pendingPairMac, 6);
+        onPairAckReceived(m);
+        pairAckPending = false;
     }
+
+    pulseTick(buzzer, now);
+    pulseTick(vibro,  now);
+
+    handleButtons();
 
     // PCF8575 poll, ADC reads, and radio sends are handled by radioTask on Core 0.
     // loop() on Core 1 handles UI, display, battery monitoring, and USB.
@@ -2402,9 +2424,13 @@ void loop() {
         tBattery=now;
         bool safeToBatRead = (uiState != UI_CALIBRATE);
         if (inaOk && safeToBatRead) {
-            float v=ina219->getBusVoltage_V()+(ina219->getShuntVoltage_mV()/1000.f);
-            float c=ina219->getCurrent_mA()/1000.f;
-            float p=ina219->getPower_mW()/1000.f;
+            float v=0, c=0, p=0;
+            if (i2cLock()) {   // PCF8575 shares this bus with radioTask on Core 0
+                v=ina219->getBusVoltage_V()+(ina219->getShuntVoltage_mV()/1000.f);
+                c=ina219->getCurrent_mA()/1000.f;
+                p=ina219->getPower_mW()/1000.f;
+                i2cUnlock();
+            }
             if (v>0.1f) {
                 // EMA smoothing — avoids jumpy readings from instantaneous current draw spikes
                 const float BATT_ALPHA = 0.2f;
@@ -2433,7 +2459,7 @@ void loop() {
     }
 
     // Backlight auto-dim
-    if (!dimmed && (now-lastActivityMs) > DIM_TIMEOUT_MS) {
+    if (!dimmed && (int32_t)(now - lastActivityMs) > (int32_t)DIM_TIMEOUT_MS) { // signed: a press may be newer than now
         ledcWrite(PIN_LCD_BL, DIM_LEVEL);
         dimmed = true;
     }
@@ -2442,7 +2468,7 @@ void loop() {
     {
         static uint32_t lastThrottleWarnMs = 0;
         bool armed = channels[6] > 1700;
-        bool throttleHigh = channels[2] > (CH_THROTTLE_MIN + 150);
+        bool throttleHigh = throttleOutOfSafeZone(150); // model-aware (car idles at centre)
         if (armed && throttleHigh && (now - lastThrottleWarnMs) > 3000) {
             lastThrottleWarnMs = now;
             beep(2, 150, 100);
@@ -2457,7 +2483,7 @@ void loop() {
     {
         bool isLinked;
         if (radioMode == RADIO_ESPNOW) {
-            isLinked = telem.fresh && (now - telem.lastRxMs) < 2000;
+            isLinked = telem.fresh && (int32_t)(now - telem.lastRxMs) < 2000; // signed: callback may be newer than now
         } else {
             isLinked = radioLinked;
         }
@@ -2475,21 +2501,14 @@ void loop() {
         wasLinked = isLinked;
     }
 
-    // 30fps render — guarded by sharedMux so radioTask doesn't write channels[]
-    // mid-frame. SW SPI sendBuffer takes ~1-2ms; radio task at 50Hz has 20ms
-    // per cycle so the brief block is well within timing budget.
+    // 30fps render — deliberately NOT under sharedMux. Software-SPI drawing takes several ms
+    // and holding the mutex would stall radioTask (and the packet timing) every frame.
+    // channels[] elements are single aligned 16-bit reads, so the worst case is a UI value
+    // that is one sample newer than its neighbour — cosmetic only.
     if (now-tRender >= 33) {
         tRender=now;
-        xSemaphoreTake(sharedMux, portMAX_DELAY);
         renderFrame();
-        xSemaphoreGive(sharedMux);
-        pollButtons(); // catch input during render to keep menu snappy
-        if (btnPending != BTN_NONE) {
-            if (dimmed) { ledcWrite(PIN_LCD_BL, settings[1].value); dimmed=false; }
-            resetActivity();
-            handleInput(btnPending);
-            btnPending=BTN_NONE;
-        }
+        handleButtons(); // catch input during render to keep menu snappy
     }
 
     yield();
